@@ -1,16 +1,28 @@
 # Báo cáo Day 25: SRE cho dịch vụ LLM
 
-Họ tên: _(điền)_ · MSSV: _(điền)_ · Máy đo (CPU, số lõi, OS, Python): _(điền)_
+Họ tên: Phan Hải Đăng · MSSV: 2A202603409 · Máy đo (CPU, số lõi, OS, Python): i7-7700HQ, 4 nhân 8 luồng, Windows 10, python 3.13+
 
 Mọi số liệu dẫn kèm đường dẫn tệp trong `results/`.
 
 ## Phần A: SLI, SLO và baseline
 
-**A1.** SLI đã chọn và lý do tách TTFT/TPOT: _(điền)_
+**A1.** SLI đã chọn và lý do tách TTFT/TPOT:
+- **SLI đã chọn** (gắn với SLO trong `submission/slo.json`: availability ≥ 99%, TTFT p95 ≤ 800 ms trên cửa sổ 30 ngày):
+  - **Availability SLI**: tỉ lệ request trả về thành công (HTTP 200) trên tổng số request hợp lệ (`success_rate`), kết hợp theo dõi `good_rate` (tỉ lệ request vừa thành công vừa có TTFT ≤ 800 ms).
+  - **Latency SLI**: tỉ lệ request có TTFT ≤ 800 ms, theo dõi qua phân vị đuôi `ttft_ms.p95` (thay vì trung bình để không che giấu độ trễ phần đuôi).
+  - Số đo baseline trong `results/baseline.json` (137 request): `success_rate = 1.0`, `good_rate = 1.0`, `ttft_ms.p95 = 190.3 ms` (p50 = 139.0 ms, p99 = 296.0 ms), `tpot_ms.p95 = 8.67 ms` (p50 = 8.57 ms) — đều đạt SLO.
+- **Lý do tách TTFT và TPOT thay vì gộp chung một "latency"**:
+  - Về trải nghiệm người dùng (streaming): TTFT phản ánh thời gian chờ đợi đến khi thấy token đầu tiên, còn TPOT phản ánh độ mượt/tốc độ sinh từng token tiếp theo.
+  - Về cơ chế hệ thống: hai chỉ số bị chi phối bởi hai pha/nút thắt khác nhau — TTFT chịu ảnh hưởng từ hàng đợi, retry/backoff và pha *prefill*, còn TPOT chịu ảnh hưởng từ pha *decode* (decode slot/băng thông sinh token). Hai mục tiêu này tối ưu theo hai hướng khác nhau, và nếu gộp thành tổng độ trễ (`total_ms`) thì sẽ phụ thuộc vào độ dài `output_tokens` (câu trả lời dài dễ bị tính là chậm dù TTFT vẫn rất nhanh).
 
-**A2.** p95 TTFT tự tính và so với `results/baseline.json`: _(điền)_
+**A2.** p95 TTFT tự tính và so với `results/baseline.json`: Tự đọc `n = 137` bản ghi `ttft_ms` từ `results/baseline.requests.jsonl` và sắp xếp tăng dần:
+- Dùng chỉ số `int(0.95 * n) = 130` (giống hàm `pct` trong `vlab/gateway.py`) hoặc công thức nearest-rank `ceil(0.95 * n) - 1 = 130`: p95 TTFT = **190,3 ms** — **khớp hoàn toàn** với `ttft_ms.p95 = 190.3` trong `results/baseline.json`.
+- Dùng nội suy tuyến tính `statistics.quantiles(xs, n=100)[94]`: p95 TTFT = **190,82 ms** — lệch `+0,52 ms` so với `results/baseline.json` do khác định nghĩa phân vị (`gateway.py` lấy phần tử rời rạc tại chỉ số `min(len(s) - 1, int(q * len(s)))` thay vì nội suy giữa hai phần tử lân cận).
+**A2.** p95 TTFT tự tính và so với `results/baseline.json`: Tự đọc `n = 137` bản ghi `ttft_ms` từ `results/baseline.requests.jsonl` và sắp xếp tăng dần:
+- Dùng chỉ số `int(0.95 * n) = 130` (giống hàm `pct` trong `vlab/gateway.py`) hoặc công thức nearest-rank `ceil(0.95 * n) - 1 = 130`: p95 TTFT = **190,3 ms** — **khớp hoàn toàn** với `ttft_ms.p95 = 190.3` trong `results/baseline.json`.
+- Dùng nội suy tuyến tính `statistics.quantiles(xs, n=100)[94]`: p95 TTFT = **190,82 ms** — lệch `+0,52 ms` so với `results/baseline.json` do khác định nghĩa phân vị (`gateway.py` lấy phần tử rời rạc tại chỉ số `min(len(s) - 1, int(q * len(s)))` thay vì nội suy giữa hai phần tử lân cận).
 
-**A3.** Error budget 30 ngày (phút, số request lỗi ở 300 req/phút): _(điền)_
+**A3.** Error budget 30 ngày của 99% (phút, số request lỗi ở 300 req/phút): 432 phút, 129600 request
 
 ## Phần B: Resilience dưới chaos
 
