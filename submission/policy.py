@@ -19,8 +19,8 @@ import time
 # --------------------------------------------------------------------------
 CONFIG = {
     "primary_model": "main-large",
-    "fallback_model": None,          # e.g. "fallback-small"; None = no fallback
-    "max_attempts": 1,               # total tries per model (1 = no retry)
+    "fallback_model": "fallback-small",          # e.g. "fallback-small"; None = no fallback
+    "max_attempts": 3,               # total tries per model (1 = no retry)
     "request_timeout_s": 10.0,       # per provider call
     "max_inflight": 1000,            # gateway concurrency cap (C)
     "tenant_rate_per_s": 1000.0,     # token-bucket refill per tenant, requests/s (C)
@@ -40,12 +40,18 @@ def backoff_delay(attempt: int, retry_after_s: float | None, rng: random.Random)
     else None. TODO: exponential backoff with full jitter, honour retry-after,
     and cap the delay so a retry never blows the TTFT SLO on its own.
     """
-    return 0.0
+    cap = 0.4
+    base = 0.1
+    hi = min(cap, base * (2 ** (attempt - 1)))
+    delay = rng.uniform(0.0, hi)
+    if retry_after_s is not None:
+        return retry_after_s
+    return delay
 
 
 def is_retryable(status: int) -> bool:
     """Which provider statuses are worth retrying? TODO: decide and justify."""
-    return False
+    return status in {429, 500, 502, 503, 504}
 
 
 # --------------------------------------------------------------------------
@@ -57,15 +63,45 @@ class CircuitBreaker:
     The starter never opens, so every request keeps hammering a dead model."""
 
     def __init__(self, failure_threshold: int, reset_s: float):
+        self.failures = 0
+        self.opened_at = 0.0
+        self.probe_in_flight = False
+        self.lock = threading.Lock()
         self.failure_threshold = failure_threshold
         self.reset_s = reset_s
         self.state = "closed"
 
     def allow(self) -> bool:
-        return True
+        with self.lock:
+            if self.state == "closed":
+                return True
+            if self.state == "half-open":
+                if not self.probe_in_flight:
+                    self.probe_in_flight = True
+                    return True
+                return False
+            if now() - self.opened_at >= self.reset_s:
+                self.state = "half-open"
+                self.probe_in_flight = True
+                return True
+            return False
 
     def record(self, success: bool) -> None:
-        pass
+        with self.lock:
+            if success:
+                self.state = "closed"
+                self.failures = 0
+                self.probe_in_flight = False
+            else:
+                if self.state == "half-open":
+                    self.state = "open"
+                    self.opened_at = now()
+                    self.probe_in_flight = False
+                elif self.state == "closed":
+                    self.failures += 1
+                    if self.failures >= self.failure_threshold:
+                        self.state = "open"
+                        self.opened_at = now()
 
 
 # --------------------------------------------------------------------------

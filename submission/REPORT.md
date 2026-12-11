@@ -18,9 +18,6 @@ Mọi số liệu dẫn kèm đường dẫn tệp trong `results/`.
 **A2.** p95 TTFT tự tính và so với `results/baseline.json`: Tự đọc `n = 137` bản ghi `ttft_ms` từ `results/baseline.requests.jsonl` và sắp xếp tăng dần:
 - Dùng chỉ số `int(0.95 * n) = 130` (giống hàm `pct` trong `vlab/gateway.py`) hoặc công thức nearest-rank `ceil(0.95 * n) - 1 = 130`: p95 TTFT = **190,3 ms** — **khớp hoàn toàn** với `ttft_ms.p95 = 190.3` trong `results/baseline.json`.
 - Dùng nội suy tuyến tính `statistics.quantiles(xs, n=100)[94]`: p95 TTFT = **190,82 ms** — lệch `+0,52 ms` so với `results/baseline.json` do khác định nghĩa phân vị (`gateway.py` lấy phần tử rời rạc tại chỉ số `min(len(s) - 1, int(q * len(s)))` thay vì nội suy giữa hai phần tử lân cận).
-**A2.** p95 TTFT tự tính và so với `results/baseline.json`: Tự đọc `n = 137` bản ghi `ttft_ms` từ `results/baseline.requests.jsonl` và sắp xếp tăng dần:
-- Dùng chỉ số `int(0.95 * n) = 130` (giống hàm `pct` trong `vlab/gateway.py`) hoặc công thức nearest-rank `ceil(0.95 * n) - 1 = 130`: p95 TTFT = **190,3 ms** — **khớp hoàn toàn** với `ttft_ms.p95 = 190.3` trong `results/baseline.json`.
-- Dùng nội suy tuyến tính `statistics.quantiles(xs, n=100)[94]`: p95 TTFT = **190,82 ms** — lệch `+0,52 ms` so với `results/baseline.json` do khác định nghĩa phân vị (`gateway.py` lấy phần tử rời rạc tại chỉ số `min(len(s) - 1, int(q * len(s)))` thay vì nội suy giữa hai phần tử lân cận).
 
 **A3.** Error budget 30 ngày của 99% (phút, số request lỗi ở 300 req/phút): 432 phút, 129600 request
 
@@ -30,12 +27,21 @@ Mọi số liệu dẫn kèm đường dẫn tệp trong `results/`.
 
 | Thay đổi | errors: success / p95 / amp | outage: success / p95 / amp | ratelimit: success / p95 / amp |
 |---|---|---|---|
-| starter (`results/before/chaos.json`) | _(điền)_ | _(điền)_ | _(điền)_ |
-| _(điền)_ | _(điền)_ | _(điền)_ | _(điền)_ |
+| starter (`results/before/chaos.json`) | `0.7681` / `168.6 ms` / `1.0` | `0.0` / `null` / `1.0` | `0.8519` / `197.4 ms` / `1.0` |
+| + Retry/Backoff (`max_attempts=3`, `base=0.1s`, `cap=0.4s`, full jitter) | `1.0` / `288.4 ms` / `1.29` | `0.0` / `null` / `3.0` | `0.9136` / `1152.4 ms` / `1.309` |
+| + Fallback (`fallback_model="fallback-small"`) | `1.0` / `274.2 ms` / `1.29` | `1.0` / `351.7 ms` / `4.0` | `0.9753` / `3159.7 ms` / `1.593` |
+| + `CircuitBreaker` (`threshold=5`, `reset_s=2.0`, `results/chaos.json`) | `1.0` / `254.4 ms` / `1.29` | `1.0` / `268.9 ms` / `1.304` | `0.9506` / `2215.6 ms` / `1.506` |
 
-**B2.** Status được retry và lý do: _(điền)_
+- Giải thích cơ chế ở `outage`: khi mới bật `fallback-small` mà chưa có `CircuitBreaker`, mọi request vẫn phải gọi đủ `max_attempts = 3` lần vào `main-large` đang sập rồi mới chuyển sang fallback (tổng `3 + 1 = 4` provider calls/request → `amplification = 4.0`, TTFT p95 tăng lên `351.7 ms`). Khi bật `CircuitBreaker`, sau 5 lỗi liên tiếp mạch chuyển sang `open` và ngắt nhanh để request nhảy thẳng sang `fallback-small` (`fallback_share = 1.0`), chỉ gửi 1 probe sau mỗi `2.0 s`, nên `amplification` giảm mạnh từ `4.0` xuống `1.304` và p95 TTFT giảm xuống `268.9 ms`.
 
-**B3.** Đánh đổi `retry-after` với TTFT ở `ratelimit`: _(điền)_
+**B2.** Status được retry và lý do:
+- **Các mã cho retry** (`is_retryable` dùng allowlist `{429, 500, 502, 503, 504}`): `500, 502, 503, 504` là lỗi tạm thời phía server/mạng, còn `429` báo tạm thời vượt rate limit — thử lại sau một khoảng backoff có khả năng cho ra kết quả thành công.
+- **Các mã không retry** (`400, 401, 403, 404` và các lỗi `4xx` khác): đây là lỗi cố định từ phía client (payload sai, thiếu/sai API key, không có quyền, sai đường dẫn), thử lại bao nhiêu lần vẫn thất bại y hệt.
+- **Tác hại nếu retry `400` hoặc `401`**: tạo tải rác lên provider (tăng `amplification` vô ích), kéo dài độ trễ phản hồi cho user, đốt quota rate limit, làm `CircuitBreaker` ghi nhận lỗi liên tiếp và có thể mở mạch nhầm ảnh hưởng tới các request hợp lệ khác; riêng `401` lặp lại liên tục còn dễ kích hoạt cơ chế chặn/khoá bảo mật.
+
+**B3.** Đánh đổi `retry-after` với TTFT ở `ratelimit`:
+- Số đo so sánh kịch bản `ratelimit`: ở bản starter (`results/before/chaos.json`) `success_rate = 0.8519`, `good_rate = 0.8519`, `ttft_ms.p95 = 197.4 ms`, `amplification = 1.0`. Khi retry và chờ đúng `retry-after` (`results/chaos.json`), `success_rate` tăng lên `0.9506` (`+9,87%`), nhưng vì thời gian ngủ theo `retry-after` (≥ 1 s) cộng thẳng vào TTFT của client nên `ttft_ms.p95` vọt lên `2215.6 ms` (vượt SLO 800 ms) và `good_rate` giảm xuống `0.8025` (`amplification = 1.506`, `fallback_share = 0.039`).
+- **Lựa chọn đánh đổi**: chọn **giữ tôn trọng `retry-after`** thay vì bắn retry sớm bất chấp rate limit. Khi upstream đang quá tải hoặc throttle, bắn thêm request dồn dập không giúp ích mà còn tạo retry storm làm nặng thêm sự cố và kéo dài thời gian hồi phục. Chấp nhận hy sinh TTFT tạm thời để cứu `success_rate` và bảo vệ provider; còn để tránh chạm `429` ngay từ đầu thì kiểm soát lưu lượng theo từng tenant ngay tại gateway (Phần C).
 
 ## Phần C: Công bằng giữa tenant và load shedding
 
