@@ -22,9 +22,9 @@ CONFIG = {
     "fallback_model": "fallback-small",          # e.g. "fallback-small"; None = no fallback
     "max_attempts": 3,               # total tries per model (1 = no retry)
     "request_timeout_s": 10.0,       # per provider call
-    "max_inflight": 1000,            # gateway concurrency cap (C)
-    "tenant_rate_per_s": 1000.0,     # token-bucket refill per tenant, requests/s (C)
-    "tenant_burst": 1000,            # token-bucket capacity per tenant (C)
+    "max_inflight": 10,            # gateway concurrency cap (C)
+    "tenant_rate_per_s": 10.0,     # token-bucket refill per tenant, requests/s (C)
+    "tenant_burst": 8,            # token-bucket capacity per tenant (C)
     "breaker_failure_threshold": 5,  # consecutive failures that open the breaker (B)
     "breaker_reset_s": 2.0,          # how long the breaker stays open (B)
 }
@@ -113,12 +113,25 @@ class TokenBucket:
     request; must be thread-safe (the gateway is multi-threaded)."""
 
     def __init__(self, rate_per_s: float, burst: int):
+        self.tokens = float(burst)
+        self.last = now()
         self.rate_per_s = rate_per_s
         self.burst = burst
         self.lock = threading.Lock()
 
     def allow(self) -> bool:
-        return True
+        with self.lock:
+            t = now()
+            elapsed = max(0.0, t - self.last)
+            self.last = t
+
+            self.tokens = min(float(self.burst), self.tokens + elapsed * self.rate_per_s)
+
+            if self.tokens >= 1.0:
+                self.tokens -= 1.0
+                return True
+            else:
+                return False
 
 
 # --------------------------------------------------------------------------
@@ -130,7 +143,7 @@ def should_shed(inflight: int, recent_p95_ttft_ms: float | None) -> bool:
     `inflight` = requests currently inside the gateway; `recent_p95_ttft_ms` =
     p95 TTFT of the last ~50 completed requests (None until enough data).
     TODO: shed on CONFIG["max_inflight"] and/or on latency."""
-    return False
+    return inflight >= CONFIG["max_inflight"]
 
 
 def now() -> float:

@@ -45,19 +45,51 @@ Mọi số liệu dẫn kèm đường dẫn tệp trong `results/`.
 
 ## Phần C: Công bằng giữa tenant và load shedding
 
-**C1.** Cách chọn `tenant_rate_per_s`, `tenant_burst`: _(điền)_
+**C1.** Cách chọn `tenant_rate_per_s`, `tenant_burst`:
+- **Từ capacity của provider**: `main-large` có `6` decode slots, thời gian phục vụ trung bình đo ở `results/baseline.requests.jsonl` là `W ≈ 0,407 s` (`total_ms` trung bình `407,25 ms`) → công suất tối đa toàn hệ thống xấp xỉ `6 / 0,407 ≈ 14,7–15 req/s`.
+- **`tenant_rate_per_s = 10.0`**: giới hạn mỗi tenant tối đa khoảng 2/3 tổng capacity, đủ chặn `noisy` (từ `30 req/s` xuống `10 req/s`) để chừa dư ~`5 req/s` cho `shop` chạy bình thường ở `fairness`, đồng thời vẫn lớn hơn tải `8 req/s` của `shop` ở `baseline`/`chaos` nên không bóp nhầm lưu lượng hợp lệ.
+- **`tenant_burst = 8`**: cho phép hấp thụ các cụm burst ngắn của lưu lượng Poisson hợp lệ (tương đương ~0,8 s lưu lượng ở mức `10 req/s`), nhưng đủ nhỏ để `noisy` không xả ngập 6 slot ngay giây đầu tiên.
+- **`max_inflight = 10`**: giữ 6 decode slots luôn đầy tải và chỉ cho phép hàng đợi tối đa `4` request (`10 - 6`), thời gian chờ thêm tối đa khoảng `4 / 15 ≈ 0,27 s` + prefill ~`0,12 s` vẫn xa dưới SLO TTFT `800 ms`.
 
-**C2.** 503 sớm so với xếp hàng, số `shop`/`noisy` trước và sau: _(điền)_
+**C2.** 503 sớm so với xếp hàng, số `shop`/`noisy` trước và sau:
+- **Cơ chế**: khi vượt quá `6` decode slots mà vẫn nhận request vào xếp hàng (request queueing), hàng đợi phình dài khiến thời gian chờ cộng dồn đẩy TTFT vượt xa SLO `800 ms`; lúc đó provider làm việc hết công suất nhưng hầu hết request hoàn thành đều đã quá hạn (goodput sụp). Ngược lại, từ chối sớm (fail fast bằng `429` từ token bucket và `503` từ load shedding) giúp client bị từ chối biết ngay để xử lý/retry sau, còn các request được nhận vào có hàng đợi ngắn nên đều đạt SLO TTFT.
+- **Số đo trước và sau**:
+  - Trước (`results/before/fairness.json`): `shop` có `good_rate = 0.1111`, `ttft_ms.p95 = 9976.9 ms` (`200`: 34, `504`: 2); `noisy` có `good_rate = 0.059`, `ttft_ms.p95 = 9913.1 ms` (`200`: 272, `429`: 29, `504`: 4).
+  - Sau (`results/fairness.json`): `shop` đạt `good_rate = 1.0`, `ttft_ms.p95 = 276.2 ms` (`200`: 36); ngay cả `noisy` tuy bị chặn sớm (`429`: 198, `503`: 5) nhưng `good_rate` vẫn tăng gần 6 lần lên `0.3344` với `ttft_ms.p95 = 283.5 ms` (`200`: 102).
 
-**C3.** Token bucket khi có nhiều replica và bản production: _(điền)_
+**C3.** Token bucket khi có nhiều replica và bản production:
+- **Vấn đề khi chạy 3 replica gateway**: nếu giữ `TokenBucket` trong bộ nhớ RAM riêng của từng process, 3 replica không chia sẻ trạng thái với nhau nên mỗi tenant sẽ được cấp hạn mức riêng ở cả 3 nơi — tổng thực tế tăng gấp 3 lần (`3 × 10 = 30 req/s`, `burst = 24`), làm mất tác dụng bảo vệ provider.
+- **Bản production cho LLM cần thêm**:
+  1. **Đồng bộ phân tán nguyên tử**: đưa trạng thái bucket ra kho chung như **Redis** và thực thi bằng **Lua script nguyên tử (atomic)** để gộp bước đọc – nạp token – kiểm tra – trừ token thành 1 thao tác duy nhất, tránh race condition khi nhiều replica truy cập đồng thời.
+  2. **Giới hạn theo token LLM (TPM/ITPM) thay vì chỉ theo số request (RPS)**: một request có prompt dài và sinh nhiều output token tiêu tốn GPU/KV-cache và giữ decode slot nặng hơn rất nhiều so với request ngắn, nên cần hạn mức theo input/output token (và hoàn lại/điều chỉnh sau khi biết số output token thực tế).
 
 ## Phần D: Capacity, đầu gối, Little's law
 
-**D1.** Đầu gối trước và sau, goodput theo offered: _(điền)_
+**D1.** Đầu gối trước và sau, goodput theo offered:
 
-**D2.** Kiểm Little's law: _(điền)_
+| `offered_rps` | Trước (`results/before/ramp.csv`): goodput / p95 TTFT / good_rate | Sau (`results/ramp.csv`): goodput / p95 TTFT / good_rate |
+|---:|---|---|
+| 4 | `3.5` / `168.7 ms` / `1.0` | `3.5` / `168.7 ms` / `1.0` |
+| 8 | `6.33` / `218.5 ms` / `1.0` | `6.33` / `191.5 ms` / `1.0` |
+| 12 | `11.83` / `404.3 ms` / `1.0` | `11.5` / `334.5 ms` / `0.9718` |
+| 16 | `16.33` / `806.7 ms` / `0.9333` | `15.67` / `364.8 ms` / `0.8952` |
+| 20 | `7.0` / `1582.3 ms` / `0.3621` | `15.5` / `372.8 ms` / `0.8017` |
+| 24 | `7.17` / `3174.6 ms` / `0.2966` | `15.83` / `451.2 ms` / `0.6552` |
+| 28 | `3.0` / `5189.1 ms` / `0.1017` | `16.0` / `485.5 ms` / `0.5424` |
 
-**D3.** Số replica cho 60 req/s và giả định: _(điền)_
+- **Trước (`results/before/ramp_meta.json`)**: đầu gối nằm ở bậc `16 req/s` (`first_step_below_slo_rps = 16`, `max_goodput_rps = 16.33`, `p95 TTFT = 806.7 ms`). Vượt đầu gối, hàng đợi phình khiến goodput sụp mạnh từ `16.33` xuống còn `7.0` (20 req/s) và `3.0` (28 req/s, `p95 TTFT = 5189.1 ms`).
+- **Sau (`results/ramp_meta.json`)**: điểm bão hoà công suất vẫn quanh `16 req/s` (`max_goodput_rps = 16.0`), `first_step_below_slo_rps = 12` (do 2/71 request rơi vào cụm burst Poisson bị shed `503` khi vượt `max_inflight = 10`, làm `success_rate = 0.9718 < 0.99` dù `p95 TTFT = 334.5 ms`). Tuy nhiên sau đầu gối (16 → 28 req/s), nhờ load shedding chặn hàng đợi phình, goodput **không bị sụp** mà giữ phẳng `15.5–16.0 req/s` (ở 28 req/s đạt `16.0 req/s` = 100% `max_goodput_rps`, `p95 TTFT = 485.5 ms` ≤ 800 ms).
+
+**D2.** Kiểm Little's law:
+- Theo định luật Little `L = λ * W`, với `S = 6` decode slots của `main-large`, thông lượng tối đa lý thuyết là `λ_max = S / W`:
+  - Dùng thời gian phục vụ trung bình đo từ `results/baseline.requests.jsonl` (`total_ms` trung bình = `407.25 ms = 0.407 s`): `λ_max = 6 / 0.407 ≈ 14.74 req/s`.
+  - Dùng thời gian giữ slot thuần không có hàng đợi (`base_ttft 0.12 s + 31 * 0.008 s ≈ 0.368–0.376 s`): `λ_max = 6 / 0.376 ≈ 15.96 req/s` (~`16.0 req/s`).
+- **So với thực đo**: `max_goodput_rps = 16.0 req/s` (`results/ramp_meta.json`) và `16.33 req/s` (`results/before/ramp_meta.json`) khớp rất sát với giới hạn Little `~15–16 req/s`. Lệch nhẹ là do `W = 0.407 s` ở baseline 8 req/s đã bao gồm một chút thời gian chờ, và mỗi bậc `ramp` chạy 6 giây theo phân phối Poisson nên số request đến dao động ngẫu nhiên.
+
+**D3.** Số replica cho 60 req/s và giả định:
+- **Provider replica**: không chia cho đỉnh bão hoà `16 req/s` (vì ở 16 req/s hệ thống đã chạm đầu gối và rớt SLO availability). Đặt mức tải an toàn dưới đầu gối khoảng `70%` đỉnh (~`10–11 req/s` mỗi replica để hấp thụ burst Poisson mà vẫn giữ TTFT p95 ≤ 800 ms và availability ≥ 99%): cần `ceil(60 / 10) = 6` replica chạy tải, cộng dự phòng **N+1** (chịu 1 replica sập hoặc bảo trì) → **7 replica provider**.
+- **Gateway replica**: gateway chủ yếu là I/O-bound nên rất nhẹ, nhưng không thể chạy 1 replica vì tạo Single Point of Failure (SPOF). Cần tối thiểu **2–3 replica gateway** sau load balancer để đảm bảo HA và rolling deploy không downtime (đi kèm Redis chung chạy Lua script nguyên tử cho token bucket phân tán).
+- **Giả định**: kích thước prompt/output tương đương baseline (~72 input tokens, 32 output tokens, `W ≈ 0.4 s`), load balancer chia đều tải giữa các replica, lưu lượng đến theo Poisson, và các replica provider độc lập nhau về slot/hạn mức.
 
 ## Phần E: Cảnh báo, runbook, postmortem
 
