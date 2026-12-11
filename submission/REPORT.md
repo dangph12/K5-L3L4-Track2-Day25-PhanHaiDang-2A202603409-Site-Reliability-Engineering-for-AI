@@ -1,6 +1,6 @@
 # Báo cáo Day 25: SRE cho dịch vụ LLM
 
-Họ tên: Phan Hải Đăng · MSSV: 2A202603409 · Máy đo (CPU, số lõi, OS, Python): i7-7700HQ, 4 nhân 8 luồng, Windows 10, python 3.13+
+Họ tên: Phan Hải Đăng · MSSV: 2A202603409 · Máy đo (CPU, số lõi, OS, Python): i7-7700HQ, 4 nhân 8 luồng, Windows 10, Python 3.13.14
 
 Mọi số liệu dẫn kèm đường dẫn tệp trong `results/`.
 
@@ -76,7 +76,29 @@ Mọi số liệu dẫn kèm đường dẫn tệp trong `results/`.
 | 20 | `7.0` / `1582.3 ms` / `0.3621` | `15.5` / `372.8 ms` / `0.8017` |
 | 24 | `7.17` / `3174.6 ms` / `0.2966` | `15.83` / `451.2 ms` / `0.6552` |
 | 28 | `3.0` / `5189.1 ms` / `0.1017` | `16.0` / `485.5 ms` / `0.5424` |
+| `offered_rps` | Trước (`results/before/ramp.csv`): goodput / p95 TTFT / good_rate | Sau (`results/ramp.csv`): goodput / p95 TTFT / good_rate |
+|---:|---|---|
+| 4 | `3.5` / `168.7 ms` / `1.0` | `3.5` / `168.7 ms` / `1.0` |
+| 8 | `6.33` / `218.5 ms` / `1.0` | `6.33` / `191.5 ms` / `1.0` |
+| 12 | `11.83` / `404.3 ms` / `1.0` | `11.5` / `334.5 ms` / `0.9718` |
+| 16 | `16.33` / `806.7 ms` / `0.9333` | `15.67` / `364.8 ms` / `0.8952` |
+| 20 | `7.0` / `1582.3 ms` / `0.3621` | `15.5` / `372.8 ms` / `0.8017` |
+| 24 | `7.17` / `3174.6 ms` / `0.2966` | `15.83` / `451.2 ms` / `0.6552` |
+| 28 | `3.0` / `5189.1 ms` / `0.1017` | `16.0` / `485.5 ms` / `0.5424` |
 
+- **Trước (`results/before/ramp_meta.json`)**: đầu gối nằm ở bậc `16 req/s` (`first_step_below_slo_rps = 16`, `max_goodput_rps = 16.33`, `p95 TTFT = 806.7 ms`). Vượt đầu gối, hàng đợi phình khiến goodput sụp mạnh từ `16.33` xuống còn `7.0` (20 req/s) và `3.0` (28 req/s, `p95 TTFT = 5189.1 ms`).
+- **Sau (`results/ramp_meta.json`)**: điểm bão hoà công suất vẫn quanh `16 req/s` (`max_goodput_rps = 16.0`), `first_step_below_slo_rps = 12` (do 2/71 request rơi vào cụm burst Poisson bị shed `503` khi vượt `max_inflight = 10`, làm `success_rate = 0.9718 < 0.99` dù `p95 TTFT = 334.5 ms`). Tuy nhiên sau đầu gối (16 → 28 req/s), nhờ load shedding chặn hàng đợi phình, goodput **không bị sụp** mà giữ phẳng `15.5–16.0 req/s` (ở 28 req/s đạt `16.0 req/s` = 100% `max_goodput_rps`, `p95 TTFT = 485.5 ms` ≤ 800 ms).
+
+**D2.** Kiểm Little's law:
+- Theo định luật Little `L = λ * W`, với `S = 6` decode slots của `main-large`, thông lượng tối đa lý thuyết là `λ_max = S / W`:
+  - Dùng thời gian phục vụ trung bình đo từ `results/baseline.requests.jsonl` (`total_ms` trung bình = `407.25 ms = 0.407 s`): `λ_max = 6 / 0.407 ≈ 14.74 req/s`.
+  - Dùng thời gian giữ slot thuần không có hàng đợi (`base_ttft 0.12 s + 31 * 0.008 s ≈ 0.368–0.376 s`): `λ_max = 6 / 0.376 ≈ 15.96 req/s` (~`16.0 req/s`).
+- **So với thực đo**: `max_goodput_rps = 16.0 req/s` (`results/ramp_meta.json`) và `16.33 req/s` (`results/before/ramp_meta.json`) khớp rất sát với giới hạn Little `~15–16 req/s`. Lệch nhẹ là do `W = 0.407 s` ở baseline 8 req/s đã bao gồm một chút thời gian chờ, và mỗi bậc `ramp` chạy 6 giây theo phân phối Poisson nên số request đến dao động ngẫu nhiên.
+
+**D3.** Số replica cho 60 req/s và giả định:
+- **Provider replica**: không chia cho đỉnh bão hoà `16 req/s` (vì ở 16 req/s hệ thống đã chạm đầu gối và rớt SLO availability). Đặt mức tải an toàn dưới đầu gối khoảng `70%` đỉnh (~`10–11 req/s` mỗi replica để hấp thụ burst Poisson mà vẫn giữ TTFT p95 ≤ 800 ms và availability ≥ 99%): cần `ceil(60 / 10) = 6` replica chạy tải, cộng dự phòng **N+1** (chịu 1 replica sập hoặc bảo trì) → **7 replica provider**.
+- **Gateway replica**: gateway chủ yếu là I/O-bound nên rất nhẹ, nhưng không thể chạy 1 replica vì tạo Single Point of Failure (SPOF). Cần tối thiểu **2–3 replica gateway** sau load balancer để đảm bảo HA và rolling deploy không downtime (đi kèm Redis chung chạy Lua script nguyên tử cho token bucket phân tán).
+- **Giả định**: kích thước prompt/output tương đương baseline (~72 input tokens, 32 output tokens, `W ≈ 0.4 s`), load balancer chia đều tải giữa các replica, lưu lượng đến theo Poisson, và các replica provider độc lập nhau về slot/hạn mức.
 - **Trước (`results/before/ramp_meta.json`)**: đầu gối nằm ở bậc `16 req/s` (`first_step_below_slo_rps = 16`, `max_goodput_rps = 16.33`, `p95 TTFT = 806.7 ms`). Vượt đầu gối, hàng đợi phình khiến goodput sụp mạnh từ `16.33` xuống còn `7.0` (20 req/s) và `3.0` (28 req/s, `p95 TTFT = 5189.1 ms`).
 - **Sau (`results/ramp_meta.json`)**: điểm bão hoà công suất vẫn quanh `16 req/s` (`max_goodput_rps = 16.0`), `first_step_below_slo_rps = 12` (do 2/71 request rơi vào cụm burst Poisson bị shed `503` khi vượt `max_inflight = 10`, làm `success_rate = 0.9718 < 0.99` dù `p95 TTFT = 334.5 ms`). Tuy nhiên sau đầu gối (16 → 28 req/s), nhờ load shedding chặn hàng đợi phình, goodput **không bị sụp** mà giữ phẳng `15.5–16.0 req/s` (ở 28 req/s đạt `16.0 req/s` = 100% `max_goodput_rps`, `p95 TTFT = 485.5 ms` ≤ 800 ms).
 
@@ -93,12 +115,59 @@ Mọi số liệu dẫn kèm đường dẫn tệp trong `results/`.
 
 ## Phần E: Cảnh báo, runbook, postmortem
 
-**E1.** Ngưỡng và % budget mỗi rule: _(điền)_
+**E1.** Ngưỡng và % budget mỗi rule:
+- Với SLO availability `99%` trên cửa sổ `30` ngày (`43.200` phút), `error_budget = 1%` (`0.01`). Cảnh báo đo **tốc độ đốt budget (burn rate)** đồng thời trên cửa sổ dài (chống báo giả do spike/blip) và cửa sổ ngắn (đảm bảo sự cố đang diễn ra và tắt cảnh báo nhanh khi hồi phục). Công thức quy đổi sang % budget 30 ngày tiêu trong cửa sổ dài: `% budget = burn_rate * (long_window_min / 43200) * 100%`.
+- Kết quả đối chiếu từ `submission/alerts.json` và `results/alerts.json`:
+  - **`page-fast`** (`severity: "page"`, `60m / 5m`, `burn_rate = 14.4`): tiêu **`2.0%`** budget 30 ngày trong 1 giờ. Bắt `fast_burn` sau `34` phút (`page_delay_min = 34`, `budget_consumed = 0.0466` = `4,66%`), lọc sạch `blip` 3 phút (`budget_consumed = 0.0029`) và 6 spike nhiễu 1 phút.
+  - **`page-slow`** (`severity: "page"`, `360m / 30m`, `burn_rate = 7`): tiêu **`5.83%`** budget 30 ngày trong 6 giờ (sát mốc chuẩn `6` = `5%` nhưng chặt hơn nhẹ để giảm nguy cơ báo giả). Bắt `slow_burn` sau `319` phút (`page_delay_min = 319`, `budget_consumed = 0.024` = `2,40%`), không page `chronic`.
+  - **`leak`** (`severity: "ticket"`, `4320m / 480m`, `burn_rate = 1.5`): tiêu **`15.0%`** budget 30 ngày trong 3 ngày (so với mốc `1` = `10%`). Tạo ticket cho `chronic` sau `3422` phút (`ticket_delay_min = 3422`, `budget_consumed = 0.1913` = `19,13%`), không đánh thức SRE ngoài giờ.
+- Tổng hợp `results/alerts.json`: `fast_burn_paged = true`, `slow_burn_paged = true`, `chronic_ticketed = true`, `chronic_paged = false`, `blip_paged = false`, `noise_pages = 0`.
 
-**E2.** Runbook cảnh báo page nhanh: _(điền)_
+**E2.** Runbook cảnh báo page nhanh (`page-fast`):
+- **Triệu chứng**: Cảnh báo `page-fast` bắn khi burn rate vượt `14.4` (tỉ lệ lỗi > `14,4%`) ở cả cửa sổ dài 60 phút và cửa sổ ngắn 5 phút, tương ứng tốc độ đốt > `2%` error budget 30 ngày mỗi giờ.
+- **Dashboard, Log JSON & OTel Span cần kiểm tra (5 phút đầu)**:
+  - Kiểm tra probe gateway: `GET /healthz` (liveness) và `GET /readyz` (readiness).
+  - Truy vấn log cấu trúc JSON (`*.requests.jsonl`), nhóm theo `status`, `reason`, `tenant`, `model` và đối chiếu `ttft_ms`, `fallback`, `attempts`, `correlation_id`:
+    - `reason` là `provider_503`, `provider_504` hoặc `breaker_open` → lỗi từ model chính `main-large`.
+    - `reason = provider_429` → chạm hạn mức ITPM theo API key ở provider.
+    - `reason = tenant_rate_limit` hoặc `shed` dồn ở một `tenant` → noisy neighbour hoặc đột biến tải.
+  - Đối chiếu OTel GenAI spans (`*.spans.jsonl`, semconv v0.1.0): `gen_ai.request.model`, `gen_ai.response.model`, `http.response.status_code`, `app.tenant`, `app.attempts`, `duration_ms`.
+- **Các bước giảm thiểu theo thứ tự ưu tiên**:
+  1. **Chặn chảy máu, ưu tiên đưa dịch vụ về trong SLO**:
+     - Nếu `main-large` lỗi `503`/`504`: bật ép định tuyến sang `fallback-small` (hoặc hạ tạm `breaker_failure_threshold`), giám sát `fallback_share` và `ttft_ms.p95`.
+     - Nếu một `tenant` gây bão tải: siết tạm `tenant_rate_per_s` và `tenant_burst` riêng cho tenant đó (hoặc tạm tách luồng `batch` khỏi luồng tương tác CSKH).
+     - Nếu `ttft_ms.p95 > 800 ms` do quá tải toàn cục: siết `max_inflight` để shed sớm bảo vệ goodput; kích hoạt scale thêm replica provider/gateway nếu thiếu capacity.
+     - Nếu `provider_429`: giảm lưu lượng vào key bị throttle, chuyển sang key/region dự phòng hoặc định tuyến bớt sang `fallback-small`.
+  2. **Rà soát thay đổi gần nhất**: kiểm tra lịch sử deploy `policy.py`, cấu hình gateway hoặc prompt mới nhất; rollback nếu trùng thời điểm burn tăng.
+  3. **Thông báo nội bộ**: cập nhật trên kênh sự cố (phạm vi ảnh hưởng, biện pháp đang chạy, mốc cập nhật tiếp theo sau 15 phút).
+- **Khi nào escalate**:
+  - Sau 15 phút thực hiện giảm thiểu nhưng burn cửa sổ ngắn 5 phút chưa hạ xuống dưới `14.4`.
+  - Cả `main-large` và `fallback-small` đồng loạt lỗi (mất phương án dự phòng), hoặc tổng error budget tiêu vượt `10%` trong cùng sự cố.
+  - Xác định lỗi diện rộng phía nhà cung cấp LLM → leo thang lên Incident Commander / SRE Lead và mở ticket khẩn với provider.
+- **Khi nào đóng cảnh báo**:
+  - Burn cửa sổ ngắn 5 phút xuống dưới ngưỡng, `success_rate >= 0.99` và `ttft_ms.p95 <= 800 ms` duy trì ổn định liên tục tối thiểu 15–30 phút.
+  - `fallback_share` đã trở về mức bình thường (khi `main-large` hồi phục) và đã ghi nhận đầy đủ mốc thời gian để viết postmortem.
 
-**E3.** Postmortem sự cố `fast_burn` (≤ 1 trang): _(điền)_
+**E3.** Postmortem sự cố `fast_burn` (không đổ lỗi, ≤ 1 trang):
+- **Tóm tắt**: Ngày 5, từ 10:00 đến 11:00 (phút `7800`–`7860` trong `results/alerts.json`), dịch vụ `cskh-agent-gateway` gặp tỉ lệ lỗi `25%` kéo dài `60` phút do suy giảm một phần cụm backend của `main-large` trong giờ cao điểm. Cảnh báo `page-fast` kích hoạt lúc 10:34 (độ trễ `34` phút); đội trực áp dụng runbook chuyển sang `fallback-small` và dịch vụ hồi phục hoàn toàn lúc 11:00.
+- **Tác động**: `25%` số request trong 60 phút cao điểm bị lỗi; tiêu tốn **`4,66%`** error budget 30 ngày (`budget_consumed = 0.0466` trong `results/alerts.json`, quy đổi tương đương ~20 phút downtime trên tổng 432 phút budget tháng). Không có rò rỉ hay mất mát dữ liệu khách hàng.
+- **Timeline (Ngày 5, giờ mô phỏng)**:
+  - `10:00` (phút `7800`): Tỉ lệ lỗi `503` từ `main-large` tăng từ mức nền `0,1%` lên `25%`.
+  - `10:34` (phút `7834`): Rule `page-fast` kích hoạt (`page_delay_min = 34`, burn vượt `14.4` ở cả cửa sổ 60m và 5m); SRE trực nhận cảnh báo.
+  - `10:38`: Kiểm tra log `*.requests.jsonl` và span `*.spans.jsonl`, xác định `provider_503` rải rác `25%` tại `main-large`; `CircuitBreaker` không tự mở vì lỗi không rơi liên tiếp đủ 5 lần.
+  - `10:42`: Áp dụng runbook chuyển lưu lượng sang `fallback-small` và gửi thông báo kiểm tra sự cố tới nhóm quản lý provider.
+  - `11:00` (phút `7860`): Cụm `main-large` ổn định, tỉ lệ lỗi về `0,1%`; chuyển dần lưu lượng về model chính.
+  - `11:15`: Xác nhận `success_rate >= 0.99` và `ttft_ms.p95 <= 800 ms` ổn định 15 phút, đóng sự cố.
+- **Nguyên nhân gốc giả định**: Suy giảm từng phần (partial outage `25%` lỗi `503`) tại một cụm backend của `main-large`. Về phía hệ thống gateway, `CircuitBreaker` hiện chỉ dựa trên bộ đếm *lỗi liên tiếp* (`failure_threshold = 5`); với xác suất lỗi rời rạc `25%`, xác suất gặp 5 lỗi liên tiếp cực thấp (`0.25^5 ≈ 0,1%`), nên mạch không tự ngắt sang `fallback-small`.
+- **Điều làm tốt**: Hệ thống cảnh báo multiwindow multi-burn-rate phát hiện chính xác `fast_burn` với `noise_pages = 0` suốt 30 ngày (không báo giả ở `blip` hay các spike 1 phút); log JSON và OTel GenAI span giúp khoanh vùng `provider_503` trong 4 phút; `fallback-small` gánh tải ổn định khi chuyển mạch.
+- **Điều cần cải thiện**: Thời gian phát hiện `34` phút vẫn tiêu mất `4,66%` budget trong giờ cao điểm; `CircuitBreaker` đếm lỗi liên tiếp kém nhạy với lỗi từng phần `20–30%`; thiếu cơ chế công tắc động để ép chuyển `fallback-small` tức thì không cần redeploy.
+- **Action items**:
+  1. Nâng cấp `CircuitBreaker` hỗ trợ ngưỡng theo **tỉ lệ lỗi trên cửa sổ trượt** (ví dụ > `20%` trong 50 request gần nhất) bổ sung cho bộ đếm lỗi liên tiếp — **Chủ sở hữu**: Team Gateway · **Hạn**: Tuần +1.
+  2. Thêm feature flag chuyển lưu lượng sang `fallback-small` tức thì qua cấu hình động trong < 1 phút — **Chủ sở hữu**: SRE On-call Lead · **Hạn**: Tuần +1.
+  3. Bổ sung bài kiểm thử chaos dạng partial outage (`25%` lỗi) vào CI để kiểm chứng tự động việc mở breaker và chuyển fallback — **Chủ sở hữu**: Platform/QA · **Hạn**: Tuần +2.
 
 ## Ghi chú dùng AI
 
-_(điền)_
+- **Công cụ sử dụng**: Antigravity AI Assistant.
+- **Phạm vi sử dụng**: Hỗ trợ giải thích khái niệm SRE (SLI/SLO/error budget, TTFT/TPOT, exponential backoff + full jitter, `retry-after`, circuit breaker, token bucket phân tán, load shedding, Little's law, multiwindow multi-burn-rate alerting), rà soát lỗi cú pháp/đơn vị/thread-safety trong mã nguồn tự viết ở `submission/policy.py` và `submission/alerts.json`
+- **Cách tự kiểm chứng**: Tự viết script Python tính lại p95 TTFT từ `results/baseline.requests.jsonl` để đối chiếu A2; tự lựa chọn, chỉnh sửa và thử nghiệm từng tham số trong `submission/policy.py` và `submission/alerts.json`; chạy lại toàn bộ `lab.py all` và `python -m labkit` để xác minh mọi số liệu trong báo cáo khớp đúng với tệp trong `results/`.
